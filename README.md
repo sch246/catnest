@@ -92,6 +92,13 @@ python3 ./catnest.py --root /path/to/my-nest check --install-hook /path/to/code-
 | `friction "<现象>" [--kind miss\|false-alarm\|bloat\|drift\|other] [--atom ID] [--open] [--meta]` | 记录运行摩擦；`--open` 升格进 `open/`；跨项目 `--meta` 暂存至 `$CATNEST_HOME/_state/meta-inbox.md` |
 | `purr` / `settle [--days 14] [--repo PATH] [--transcript JSONL] [--apply]` | 沉水已闭环超期 `open/`（豁免 `[未闭合]`/`张力:`），汇总猫闸规则级客观触发/绕行分母，提取回退与会话结构指针供人工授权 `retro` |
 
+| `tree [ID]` / `impact <ID或源码路径>` | 分别看目录上下级、反向依赖及相关开放卡 |
+| `review [ID]` | 无参数列所有开放卡；给定节点只列直接挂钩的卡 |
+| `assemble --node ID` / `accept --node ID …` | 派发现状契约的一跳包，按文件验收交卷 |
+| `coverage --repo PATH [--ref REF]` | 按固定提交核对生产 Java 文件的证据覆盖 |
+
+[分形工作流：现状契约、意图差异和独立验收](docs/fractal-workflow.md)。
+
 ## License
 
 [MIT](LICENSE)

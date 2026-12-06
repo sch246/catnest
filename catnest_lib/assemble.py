@@ -122,6 +122,18 @@ def _within_context_budget(text: str, max_lines: int, max_bytes: int) -> bool:
 
 
 def cmd_assemble(root: Path, args: argparse.Namespace) -> int:
+    if getattr(args, 'node', None):
+        from .intent_graph import bundle
+        if args.recipe or args.task or args.list or args.files_only or args.json or args.print_bundle:
+            raise ValueError('`--node` 只导出一个原子的盲写局部包，不能和 recipe、列表或整包输出模式混用。')
+        node = args.node.strip().strip('[]').strip()
+        text, _ = bundle(root, node)
+        if not _within_context_budget(text, args.max_lines, args.max_bytes):
+            lines = len(text.splitlines())
+            size = len(text.encode('utf-8'))
+            raise ValueError(f'局部包 {lines} 行 / {size} 字节，超出预算（{args.max_lines} 行 / {args.max_bytes} 字节）；请拆契约，不要截断。')
+        print(text, end='')
+        return 0
     role = getattr(args, "role", "main") or "main"
     task = getattr(args, "task", None)
     role_card = load_role_card(role, root)

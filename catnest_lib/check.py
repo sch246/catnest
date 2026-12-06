@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import extract_materialized_paths, parse_canon_atoms, state_dir
 
-META_RE = re.compile(r"^#\s*(watches|atoms|summary|mutate|kind|category|tier)\s*:\s*(.+)$", re.M)
+META_RE = re.compile(r"^#\s*(watches|atoms|summary|mutate|kind|category|tier|blind|candidate)\s*:\s*(.+)$", re.M)
 # Optional scoped watches: field:robot-a@2026-11-20(src/motion/*,config/bt.json)
 FIELD_RE = re.compile(r"field:([A-Za-z0-9_.-]+)@(\d{4}-\d{2}-\d{2})(?:\(([^)]+)\))?")
 
@@ -26,6 +26,8 @@ def parse_probe_meta(path: Path) -> dict:
         k, v = m.group(1), m.group(2).strip()
         if k == "watches":
             meta["watches"] = [w.strip() for w in re.split(r"[,，]", v) if w.strip()]
+        elif k in ('blind', 'candidate'):
+            meta[k] = v
         elif k == "atoms":
             meta["atoms"] = [a.strip() for a in re.split(r"[,，]", v) if a.strip()]
         elif k == "mutate":
@@ -128,9 +130,26 @@ def cmd_check(root: Path, args: argparse.Namespace) -> int:
     changed: list[str] | None = None
     if args.diff and not args.all and not args.mutate:
         changed = git_changed_files(repo, args.diff)
-        metas = [m for m in metas if matches_any(changed, m["watches"])]
+        metas = [m for m in metas if m.get('blind') or matches_any(changed, m["watches"])]
 
-    results = [run_probe(root, repo, m) for m in metas]
+    results = []
+    for m in metas:
+        pending = None
+        if m.get('blind'):
+            from .witness import inspect
+            info = inspect(root, m)
+            if info['state'] != 'pass':
+                pending = dict(name=m['path'].name, kind=m['kind'], summary=m['summary'],
+                               atoms=m['atoms'], ok=False, output=info['message'],
+                               warnings=[], blind=True, state=info['state'])
+        if pending:
+            results.append(pending)
+        else:
+            result = run_probe(root, repo, m)
+            if m.get('blind'):
+                result['blind'] = True
+                result['state'] = 'pass' if result['ok'] else 'fail'
+            results.append(result)
     fake_pen = run_mutation_checks(root, metas) if getattr(args, "mutate", False) else []
     expired: list[dict] = []
     if (repo / ".git").exists():
@@ -145,7 +164,10 @@ def cmd_check(root: Path, args: argparse.Namespace) -> int:
                 if cfiles:
                     expired.append({"id": atom["id"], "target": target, "date": dt, "changed_count": len(cfiles)})
 
-    failed = [r for r in results if not r["ok"]]
+    pending_states = ("unverified", "stale_contract", "stale_input", "broken")
+    blind = [r for r in results if r.get("blind")]
+    blind_pending = [r for r in blind if r.get("state") in pending_states]
+    failed = [r for r in results if not r["ok"] and r.get("state") not in pending_states]
     hyg = [r for r in results if r["kind"] == "HYGIENE"]
     anc = [r for r in results if r["kind"] == "ANCHORED"]
     hyg_pass = sum(1 for r in hyg if r["ok"])
@@ -153,13 +175,34 @@ def cmd_check(root: Path, args: argparse.Namespace) -> int:
     tier_summary = f"HYGIENE: {hyg_pass}/{len(hyg)} | ANCHORED: {anc_pass}/{len(anc)}"
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    bad = bool(failed or expired or fake_pen)
-    status = "CLEAN" if not bad else f"ALERT ({len(failed)} FAIL, {len(expired)} EXPIRED, {len(fake_pen)} FAKE_PEN)"
+    passed = sum(1 for r in results if r["ok"])
+    bad = bool(failed or expired or fake_pen or blind_pending)
+    status_tail = f"{len(failed)} FAIL, {len(expired)} EXPIRED, {len(fake_pen)} FAKE_PEN"
+    if blind_pending:
+        status_tail += f", {len(blind_pending)} 盲写待处理"
+    status = "CLEAN" if not bad else f"ALERT ({status_tail})"
     lines = [
         f"# _state/suspect.md — {status}",
-        f"- generated: {now_str} | probes run: {len(results)} ({tier_summary}) | diff: {args.diff or ('MUTATE' if getattr(args, 'mutate', False) else 'ALL')}",
+        f"- generated: {now_str} | probes: {len(results)} (pass {passed}, pending {len(blind_pending)}) | {tier_summary} | diff: {args.diff or ('MUTATE' if getattr(args, 'mutate', False) else 'ALL')}",
         "",
     ]
+    labels = {"unverified": "待验收", "stale_contract": "契约已变",
+              "stale_input": "验收失效", "broken": "无法核对"}
+
+    def result_label(r: dict) -> str:
+        if r["ok"]:
+            return "PASS"
+        if r.get("state") in pending_states:
+            return labels.get(r["state"], "待验收")
+        return "FAIL"
+
+    if blind_pending:
+        lines.append("## 盲写验收（独立裁判还没放行）")
+        for r in blind_pending:
+            lines.append(f"- **{result_label(r)}** `{r['name']}` ({', '.join(r['atoms']) or '-'}): {r['summary']}")
+            for ol in r["output"].splitlines():
+                lines.append(f"  > {ol}")
+        lines.append("")
     if failed:
         lines.append("## FAIL 探针（需修复或更新断言）")
         for r in failed:
@@ -181,20 +224,23 @@ def cmd_check(root: Path, args: argparse.Namespace) -> int:
         lines.append(f"## 探针明细 · HYGIENE（格式与结构卫生：{hyg_pass}/{len(hyg)}）")
         if hyg:
             for r in hyg:
-                lines.append(f"- [{'PASS' if r['ok'] else 'FAIL'}] `{r['name']}` — {r['summary']}")
+                lines.append(f"- [{result_label(r)}] `{r['name']}` — {r['summary']}")
         else:
             lines.append("- （无）")
         lines.append("")
         lines.append(f"## 探针明细 · ANCHORED（外部真值与河岸锚定：{anc_pass}/{len(anc)}）")
         if anc:
             for r in anc:
-                lines.append(f"- [{'PASS' if r['ok'] else 'FAIL'}] `{r['name']}` — {r['summary']}")
+                lines.append(f"- [{result_label(r)}] `{r['name']}` — {r['summary']}")
         else:
             lines.append("- （无）")
 
     suspect_path = state_dir(root) / "suspect.md"
     suspect_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-    print(f"check: {status} ({len(results) - len(failed)}/{len(results)} probes pass | {tier_summary}) -> {suspect_path}")
+    if blind:
+        print(f"检查{'需处理' if bad else '通过'}：{passed}/{len(results)} 项通过。明细：_state/suspect.md")
+    else:
+        print(f"check: {status} ({passed}/{len(results)} probes pass | {tier_summary}) -> {suspect_path}")
     seen_warns: set[str] = set()
     for a in parse_canon_atoms(root):
         if a.get("has_materialized"):
@@ -211,9 +257,15 @@ def cmd_check(root: Path, args: argparse.Namespace) -> int:
                 print(f"  {w}")
     for r in failed:
         print(f"  FAIL [{r['kind']}] {r['name']}: {r['output'].splitlines()[0] if r['output'] else 'non-zero exit'}")
+    for r in blind_pending:
+        detail = r['output'].splitlines()[0] if r['output'] else r['name']
+        label = result_label(r)
+        print(f"  {detail if detail.startswith(label) else label + '：' + detail}")
+    if blind and (expired or fake_pen):
+        print(f"  另需复核：{len(expired)} 条现场结论过期，{len(fake_pen)} 项未检出故意引入的错误。")
     for fp in fake_pen:
         print(f"  FAKE_PEN {fp}")
-    return 1 if (failed or fake_pen) else 0
+    return 1 if (failed or fake_pen or blind_pending) else 0
 
 
 def _install_hook(root: Path, repo: Path) -> int:
