@@ -112,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(handler=cmd_assemble)
 
     from catnest_lib.intent_graph import cmd_tree, cmd_impact, cmd_review, cmd_coverage
+    from catnest_lib.forge import cmd_forge
     from catnest_lib.witness import cmd_accept
     s = sub.add_parser(
         'accept',
@@ -139,6 +140,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--repo', required=True)
     s.add_argument('--ref', default='HEAD')
     s.set_defaults(handler=cmd_coverage)
+
+    s = sub.add_parser('forge', help='交叉火炼抽样与 MDL 描述长度账（删除测试 + 跨分支坍缩）')
+    s.add_argument('--k', type=int, default=3, help='随机跨分支抽取的节点数（默认 3）')
+    s.add_argument('--seed', type=int, help='抽样随机种子（可选，便于复现）')
+    s.add_argument('--nodes', help='手动指定炉内节点 ID（逗号分隔），用于定向火炼或复算 ΔL')
+    s.add_argument('--include-index', action='store_true', help='随机抽样时包含目录页 INDEX.md')
+    s.add_argument('--stats', action='store_true', help='仅输出全窝净描述长度账 L(Model) 与肥瘦榜')
+    s.add_argument('--json', action='store_true', help='用 JSON 输出')
+    s.set_defaults(handler=cmd_forge)
 
     s = sub.add_parser("check", help="跑行为探针并刷新告警文件（_state/suspect.md）")
     s.add_argument("--all", action="store_true", help="不看 diff，跑全部探针")

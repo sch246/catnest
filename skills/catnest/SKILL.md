@@ -22,11 +22,13 @@ python3 <CATNEST_HOME>/catnest.py --root <窝> note "<新想法或修正>" [--op
 python3 <CATNEST_HOME>/catnest.py --root <窝> recall "<想法或关键词>"
 python3 <CATNEST_HOME>/catnest.py --root <窝> touch <原子ID或open/名>
 
-# 2.5 分形意图目录、依赖反查、覆盖账与局部盲写验收
+# 2.5 分形意图目录、依赖反查、覆盖账、交叉火炼与局部盲写验收
 python3 <CATNEST_HOME>/catnest.py --root <窝> tree [节点ID]
 python3 <CATNEST_HOME>/catnest.py --root <窝> impact <节点ID>
 python3 <CATNEST_HOME>/catnest.py --root <窝> review
 python3 <CATNEST_HOME>/catnest.py --root <窝> coverage --repo <仓>
+python3 <CATNEST_HOME>/catnest.py --root <窝> forge --stats
+python3 <CATNEST_HOME>/catnest.py --root <窝> forge --k 3 [--nodes ID1,ID2]
 python3 <CATNEST_HOME>/catnest.py --root <窝> assemble --node <节点ID> > packet.md
 python3 <CATNEST_HOME>/catnest.py --root <窝> accept --node <节点ID> --repo <仓> --package-file packet.md --implementation-file impl.py
 

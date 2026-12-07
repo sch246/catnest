@@ -96,6 +96,7 @@ python3 ./catnest.py --root /path/to/my-nest check --install-hook /path/to/code-
 | `review [ID]` | 无参数列所有开放卡；给定节点只列直接挂钩的卡 |
 | `assemble --node ID` / `accept --node ID …` | 派发现状契约的一跳包，按文件验收交卷 |
 | `coverage --repo PATH [--ref REF]` | 按固定提交核对生产 Java 文件的证据覆盖 |
+| `forge [--stats\|--k 3 --seed N\|--nodes ID1,ID2]` | 统计正文净描述长度 `L(Model)`，跨分支抽样做浪花去噪与交叉坍缩 |
 
 [分形工作流：现状契约、意图差异和独立验收](docs/fractal-workflow.md)。
 
