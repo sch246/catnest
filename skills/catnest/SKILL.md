@@ -5,7 +5,7 @@ description: 猫窝（catnest）自维护人机研发工作流。面向想法与
 
 # 猫窝工作流（catnest）
 
-跨项目判断心法见 `rising-sea`；本技能只管可执行手册入口与命令路由。完整规范见仓库根目录 `../../README.md`，文档局部性与自然裂变参考 `../../docs/locality-blueprint.md`，角色配额与行动契约单一真源见 `../../roles.json`（及生成的 `../../templates/roles.md`）。
+跨项目判断心法见 `rising-sea`（`https://github.com/sch246/rising-sea-skill`）；本技能只管可执行手册入口与命令路由。完整规范见仓库根目录 `../../README.md`，分形意图目录与盲写验收指南见 `../../docs/fractal-workflow.md`，文档局部性与自然裂变参考 `../../docs/locality-blueprint.md`，角色配额与行动契约单一真源见 `../../roles.json`（及生成的 `../../templates/roles.md`）。
 
 设 `<CATNEST_HOME>` 为 `catnest` 仓库目录（即 `$(cd "$(dirname <SKILL.md>)/../.." && pwd)`）。
 
@@ -21,6 +21,14 @@ python3 <CATNEST_HOME>/catnest.py --root <窝> assemble --role deputy|worker|ten
 python3 <CATNEST_HOME>/catnest.py --root <窝> note "<新想法或修正>" [--open]
 python3 <CATNEST_HOME>/catnest.py --root <窝> recall "<想法或关键词>"
 python3 <CATNEST_HOME>/catnest.py --root <窝> touch <原子ID或open/名>
+
+# 2.5 分形意图目录、依赖反查、覆盖账与局部盲写验收
+python3 <CATNEST_HOME>/catnest.py --root <窝> tree [节点ID]
+python3 <CATNEST_HOME>/catnest.py --root <窝> impact <节点ID>
+python3 <CATNEST_HOME>/catnest.py --root <窝> review
+python3 <CATNEST_HOME>/catnest.py --root <窝> coverage --repo <仓>
+python3 <CATNEST_HOME>/catnest.py --root <窝> assemble --node <节点ID> > packet.md
+python3 <CATNEST_HOME>/catnest.py --root <窝> accept --node <节点ID> --repo <仓> --package-file packet.md --implementation-file impl.py
 
 # 3. 交付后跑猫须反射（诚实分栏 HYGIENE vs ANCHORED；--mutate 抓假穿透；禁遗留免检 [意图]）
 python3 <CATNEST_HOME>/catnest.py --root <窝> check --all
