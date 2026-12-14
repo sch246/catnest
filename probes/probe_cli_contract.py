@@ -93,7 +93,7 @@ def main() -> int:
         r_fo = run([*cli, "--root", str(sandbox), "assemble", "orange", "--files-only"])
         assert r_fo.returncode == 0 and "### [C1] 测试事实" not in r_fo.stdout
         r_dep = run([*cli, "--root", str(sandbox), "assemble", "--role", "deputy"])
-        assert r_dep.returncode == 0 and "[ROLE: deputy]" in r_dep.stdout and "stream was interrupted" in r_dep.stdout
+        assert r_dep.returncode == 0 and "[ROLE: deputy]" in r_dep.stdout and "[UNCLOSED]" in r_dep.stdout and "200k" in r_dep.stdout
         assert run([*cli, "--root", str(sandbox), "friction", "测试摩擦", "--kind", "miss", "--open"]).returncode == 0
 
         fake_engine = Path(td) / "engine_home"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import os
 import re
 import secrets
@@ -50,6 +51,7 @@ EXTERNAL_ANCHOR_RE = re.compile(
 )
 TEST_DEBT_TAG_RE = re.compile(r"\[猫闸客观审计\s*·\s*测试负债:")
 CMD_DIR_HINT_RE = re.compile(r"(?:(?:^|[;&\n]\s*)cd\s+|git\s+-C\s+)(?:\"([^\"]+)\"|'([^']+)'|(\S+))")
+FORCE_FLAG_RE = re.compile(r"\A--catnest-force[ \t]*\r?\n")
 
 ALLOWED_MAIN_TOOLS = {
     "invoke_subagent", "send_message", "manage_subagents", "manage_task",
@@ -90,6 +92,7 @@ def _save_json(p: Path, data: dict) -> None:
 def load_policy(nest_root: Path | None = None) -> dict:
     cfg = _load_json(_engine_root() / "roles.json")
     defaults = {
+        "enforcement_mode": "soft",
         "escape_phrase": "解除猫闸",
         "session_ttl_sec": 86400,
         "max_continuations": 3,
@@ -98,7 +101,7 @@ def load_policy(nest_root: Path | None = None) -> dict:
         "max_denials_streak": 5,
         "warn_denials_streak": 3,
         "bytes_per_token_fallback": 4,
-        "test_debt_gate_enabled": True,
+        "test_debt_gate_enabled": False,
         "test_debt_line_threshold": 30,
         **(cfg.get("defaults") or {}),
     }
@@ -110,6 +113,94 @@ def load_policy(nest_root: Path | None = None) -> dict:
             for rname, rspec in (ov.get("roles") or {}).items():
                 roles[rname] = {**roles.get(rname, {}), **rspec}
     return {"defaults": defaults, "roles": roles}
+
+
+def _is_strict_mode(defs: dict) -> bool:
+    return str(defs.get("enforcement_mode") or "soft").strip().lower() == "strict"
+
+
+def _is_nest_truth_path(rp: Path, nest_root: Path) -> bool:
+    return _is_within(rp, nest_root / "canon") or _is_within(rp, nest_root / "open")
+
+
+def _truthy_force(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on", "force")
+    return False
+
+
+def _grant_path(cid: str, rule: str) -> Path:
+    # Separate files let concurrent consumers claim a grant by atomic rename.
+    key = hashlib.sha256(f"{cid}\0{rule}".encode()).hexdigest()
+    return gate_cache_dir() / f"force_{key}.json"
+
+
+def _issue_force_grant(cid: str, rule: str, ttl_sec: int = 300) -> Path:
+    p = _grant_path(cid, rule)
+    _save_json(p, {"expires": time.time() + ttl_sec})
+    return p
+
+
+def _claim_force_grant(cid: str, rule: str) -> bool:
+    for key in (rule, "*"):
+        p = _grant_path(cid, key)
+        if not p.is_file():
+            continue
+        with tempfile.TemporaryDirectory(dir=p.parent) as tmp:
+            claimed = Path(tmp) / "grant.json"
+            try:
+                p.replace(claimed)
+            except FileNotFoundError:
+                continue
+            expires = _load_json(claimed).get("expires")
+            if isinstance(expires, (int, float)) and expires > time.time():
+                return True
+    return False
+
+
+def _consume_force_bypass(
+    cid: str, role: str, rule: str, tname: str, args: dict,
+    nest_root: Path, st: dict, st_path: Path,
+) -> tuple[bool, dict]:
+    """Check explicit force parameter / flag / one-shot grant; log audited `force_bypass` on hit."""
+    cleaned_args = dict(args)
+    matched = _truthy_force(args.get("force"))
+    if rule == "sub_no_spawn" and (tname == "invoke_subagent" or (tname == "swarm" and args.get("action") == "add")):
+        key = "Prompt" if tname == "invoke_subagent" else "brief"
+        text = args.get(key)
+        if isinstance(text, str) and FORCE_FLAG_RE.match(text):
+            cleaned_args[key] = FORCE_FLAG_RE.sub("", text, count=1)
+            matched = True
+    if not matched and cid:
+        matched = _claim_force_grant(cid, rule)
+    if not matched:
+        return False, args
+
+    st["denied_streak"] = 0
+    st["updated_at"] = time.time()
+    _save_json(st_path, st)
+    _log_gate_event("force_bypass", role=role, rule=rule, tool=tname, nest_root=nest_root)
+    return True, cleaned_args
+
+
+def _safety_deny_reason(rule: str, base_msg: str, cid: str, *, is_spawn: bool = False) -> str:
+    if is_spawn:
+        return (
+            f"{base_msg} "
+            "如确需破例绕过，请在工具参数中传 `force=true` 或在派单首行单独写 `--catnest-force` 后重试"
+            "（本次强制绕过将记录到审计日志）。"
+        )
+    cid_arg = f" --cid {cid}" if cid else ""
+    gate_path = Path(__file__).resolve()
+    return (
+        f"{base_msg} "
+        f"如确需破例绕过，请传 `force=true`，或先运行 `python3 {gate_path} --force {rule}{cid_arg}` 后重试"
+        "（本次强制绕过将记录到审计日志）。"
+    )
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -938,7 +1029,9 @@ def _render_child_role_card(child_role: str, pol: dict) -> str:
 
 def _build_dispatch_text(child_role: str, nest_root: Path, parent_cid: str, pol: dict, clean_body: str) -> str:
     stamp = _issue_stamp(child_role, nest_root, parent_cid)
-    if f"--- [ROLE: {child_role}] ---" in clean_body:
+    # Only a leading card with an actual list item replaces the defaults.
+    header, _, rest = clean_body.lstrip().partition("\n")
+    if header.rstrip() == f"--- [ROLE: {child_role}] ---" and re.match(r"[-*+][ \t]+\S", rest.lstrip()):
         return stamp + clean_body
     card = _render_child_role_card(child_role, pol)
     return f"{stamp}{card}\n{clean_body}" if card else f"{stamp}{clean_body}"
@@ -953,10 +1046,17 @@ def _handle_spawn_tool(
     if tname not in SPAWN_TOOLS and not is_swarm_mut:
         return None
     if not rspec.get("can_spawn", False):
-        return _deny_with_streak(
-            st, st_path, f"猫闸拦截：`{role}` 禁止派生子代理（0 spawn），请只答当前窄问题并回传。",
-            role=role, rule="sub_no_spawn", tool=tname, nest_root=nest_root,
-        )
+        bypassed, args = _consume_force_bypass(cid, role, "sub_no_spawn", tname, args, nest_root, st, st_path)
+        if not bypassed:
+            return _deny_with_streak(
+                st, st_path,
+                _safety_deny_reason(
+                    "sub_no_spawn",
+                    f"猫闸安全底线拦截：`{role}` 禁止派生子代理（0 spawn），请只答当前窄问题并回传。",
+                    cid, is_spawn=True,
+                ),
+                role=role, rule="sub_no_spawn", tool=tname, nest_root=nest_root,
+            )
     if not is_swarm_add and tname not in SPAWN_TOOLS:
         return None
 
@@ -1008,6 +1108,9 @@ def _eval_main_tool(
     payload: dict, pol: dict, rspec: dict, defs: dict, tname: str, args: dict,
     nest_root: Path, cwd: str, st: dict, st_path: Path,
 ) -> dict:
+    if not _is_strict_mode(defs):
+        return _allow_reset_streak(st, st_path)
+
     tpath = str(payload.get("transcriptPath") or "")
     if tname == "send_message":
         recip = str(args.get("Recipient") or "")
@@ -1139,118 +1242,180 @@ def _eval_subagent_tool(
     payload: dict, role: str, rspec: dict, defs: dict, parent_cid: str | None,
     tname: str, args: dict, nest_root: Path, cwd: str, st: dict, st_path: Path,
 ) -> dict:
+    cid = str(payload.get("conversationId") or "")
     tpath = str(payload.get("transcriptPath") or "")
     art_dir = str(payload.get("artifactDirectoryPath") or "")
+    strict = _is_strict_mode(defs)
 
-    # 1. Cumulative stream-interrupt circuit breaker (>=3 across session)
-    total_int = count_total_interrupts(tpath)
-    if total_int >= int(defs.get("max_interrupts_total", 3)):
-        if tname in ("post_message", "swarm_wait"):
-            return _allow_reset_streak(st, st_path)
-        return _deny_with_streak(
-            st, st_path,
-            f"猫闸断流熔断：当前会话累计发生 {total_int} 次 `stream was interrupted`（>=3），禁止继续读写或执行空烧，请立即交卷退役。",
-            role=role, rule="sub_interrupt_breaker", tool=tname, nest_root=nest_root,
-        )
+    if strict:
+        # --- Strict mode checks (opt-in via `enforcement_mode: "strict"`) ---
+        # 1. Cumulative stream-interrupt circuit breaker (>=3 across session)
+        total_int = count_total_interrupts(tpath)
+        if total_int >= int(defs.get("max_interrupts_total", 3)):
+            if tname in ("post_message", "swarm_wait"):
+                return _allow_reset_streak(st, st_path)
+            return _deny_with_streak(
+                st, st_path,
+                f"猫闸断流熔断：当前会话累计发生 {total_int} 次 `stream was interrupted`（>=3），禁止继续读写或执行空烧，请立即交卷退役。",
+                role=role, rule="sub_interrupt_breaker", tool=tname, nest_root=nest_root,
+            )
 
-    # 2. One-shot operator rule (`worker` retired after posting `[done]`)
-    done_already = bool(st.get("done_posted")) or (bool(rspec.get("one_shot_done")) and has_posted_done_in_transcript(tpath))
-    if done_already and rspec.get("one_shot_done"):
-        st["done_posted"] = True
-        if tname in ("post_message", "swarm_wait", "read_board", "manage_task"):
-            return _allow_reset_streak(st, st_path)
-        return _deny_with_streak(
-            st, st_path,
-            "猫闸一次性算子熔断：该 worker 已发送过 `[done]` 退役，严禁跨任务复用执行读写或命令！请回复提示协调者调用 `swarm add` 启动干净新会话。",
-            role=role, rule="sub_one_shot_done", tool=tname, nest_root=nest_root,
-        )
+        # 2. One-shot operator rule (`worker` retired after posting `[done]`)
+        done_already = bool(st.get("done_posted")) or (bool(rspec.get("one_shot_done")) and has_posted_done_in_transcript(tpath))
+        if done_already and rspec.get("one_shot_done"):
+            st["done_posted"] = True
+            if tname in ("post_message", "swarm_wait", "read_board", "manage_task"):
+                return _allow_reset_streak(st, st_path)
+            return _deny_with_streak(
+                st, st_path,
+                "猫闸一次性算子熔断：该 worker 已发送过 `[done]` 退役，严禁跨任务复用执行读写或命令！请回复提示协调者调用 `swarm add` 启动干净新会话。",
+                role=role, rule="sub_one_shot_done", tool=tname, nest_root=nest_root,
+            )
 
-    if tname == "post_message":
-        msg_text = str(args.get("text") or "")
-        if DONE_TAG_RE.search(msg_text):
-            if role == "worker" and defs.get("test_debt_gate_enabled", True):
-                debt = _inspect_worker_test_debt(cwd, st)
-                threshold = int(rspec.get("test_debt_line_threshold") or defs.get("test_debt_line_threshold") or 30)
-                if debt["new_test_files"] or debt["net_lines"] > threshold:
-                    new_cnt = len(debt["new_test_files"])
-                    has_anchor = bool(EXTERNAL_ANCHOR_RE.search(msg_text))
-                    was_challenged = bool(st.get("test_debt_challenged"))
-                    if not has_anchor and not was_challenged:
-                        st["test_debt_challenged"] = True
-                        return _deny_with_streak(
-                            st, st_path,
-                            f"猫闸出口软拦截（反自证单测 · 测试负债 +{debt['net_lines']} 行）：检测到新建测试文件 {new_cnt} 个 / "
-                            f"测试净增 +{debt['net_lines']} 行（{debt['file_summary']}），但交卷消息未写明实现外真值来源。"
-                            "请优先删除自证 Mock 测试仅留编译验证，或在 `[done]` 中补写「外部实尺: <来源>」/「存量同步: <理由>」与三档口径后重发。",
+        if tname == "post_message":
+            msg_text = str(args.get("text") or "")
+            if DONE_TAG_RE.search(msg_text):
+                if role == "worker" and defs.get("test_debt_gate_enabled", True):
+                    debt = _inspect_worker_test_debt(cwd, st)
+                    threshold = int(rspec.get("test_debt_line_threshold") or defs.get("test_debt_line_threshold") or 30)
+                    if debt["new_test_files"] or debt["net_lines"] > threshold:
+                        new_cnt = len(debt["new_test_files"])
+                        has_anchor = bool(EXTERNAL_ANCHOR_RE.search(msg_text))
+                        was_challenged = bool(st.get("test_debt_challenged"))
+                        if not has_anchor and not was_challenged:
+                            st["test_debt_challenged"] = True
+                            return _deny_with_streak(
+                                st, st_path,
+                                f"猫闸出口软拦截（反自证单测 · 测试负债 +{debt['net_lines']} 行）：检测到新建测试文件 {new_cnt} 个 / "
+                                f"测试净增 +{debt['net_lines']} 行（{debt['file_summary']}），但交卷消息未写明实现外真值来源。"
+                                "请优先删除自证 Mock 测试仅留编译验证，或在 `[done]` 中补写「外部实尺: <来源>」/「存量同步: <理由>」与三档口径后重发。",
+                                role=role, rule="exit_test_debt", tool=tname, nest_root=nest_root,
+                            )
+                        _log_gate_event(
+                            "anchor_pass" if has_anchor else "retry_bypass",
                             role=role, rule="exit_test_debt", tool=tname, nest_root=nest_root,
                         )
-                    _log_gate_event(
-                        "anchor_pass" if has_anchor else "retry_bypass",
-                        role=role, rule="exit_test_debt", tool=tname, nest_root=nest_root,
+                        st["done_posted"] = True
+                        st["tool_count"] = int(st.get("tool_count", 0)) + 1
+                        st["denied_streak"] = 0
+                        st["updated_at"] = time.time()
+                        _save_json(st_path, st)
+                        if not TEST_DEBT_TAG_RE.search(msg_text):
+                            audit_line = (
+                                f"\n\n[猫闸客观审计 · 测试负债: +{debt['net_lines']}行"
+                                f" | 新建测试文件 {new_cnt} 个 ({debt['file_summary']})]"
+                            )
+                            return {"action": "overwrite", "overwrite": {"text": msg_text + audit_line}}
+                        return {"action": "pass"}
+                    if st.get("test_debt_challenged"):
+                        _log_gate_event("debt_cleaned", role=role, rule="exit_test_debt", tool=tname, nest_root=nest_root)
+                st["done_posted"] = True
+            st["tool_count"] = int(st.get("tool_count", 0)) + 1
+            return _allow_reset_streak(st, st_path)
+
+        if tname == "send_message":
+            recip = str(args.get("Recipient") or "")
+            if recip == "parent" or (parent_cid and recip == parent_cid):
+                return _deny_with_streak(
+                    st, st_path, "子代理完工请直接输出纯文本结束回合，勿向父会话调 send_message。",
+                    role=role, rule="sub_send_message_to_parent", tool=tname, nest_root=nest_root,
+                )
+            return _allow_reset_streak(st, st_path)
+
+        if tname in ("manage_subagents", "manage_task", "swarm_wait", "read_board"):
+            return _allow_reset_streak(st, st_path)
+
+        # 3. Hard token watermark check
+        hard_tokens = rspec.get("hard_tokens")
+        cur_tokens = estimate_context_tokens(tpath, int(defs.get("bytes_per_token_fallback", 4)))
+        if hard_tokens is not None and cur_tokens >= int(hard_tokens):
+            ok_write = False
+            if tname in ("write_file", "edit_file"):
+                raw_p = str(args.get("Path") or args.get("path") or "")
+                p = Path(raw_p).expanduser()
+                rp = (p if p.is_absolute() else (Path(cwd) / p)).resolve()
+                if rspec.get("write_scope") == "dig_only":
+                    ok_write = _is_within(rp, nest_root / "_state" / "dig") and len(str(args.get("Content") or "")) <= 8192
+                else:
+                    ok_write = _is_handoff_write(rp, nest_root, art_dir, args)
+            if not ok_write:
+                return _deny_with_streak(
+                    st, st_path,
+                    f"猫闸硬水位熔断（{role}: ~{cur_tokens} >= {hard_tokens} tokens）：严禁继续 `read_file` 或执行探索命令！"
+                    "仅放行向 `_state/dig/` 写入交接记录，并发送 `[done]` 交卷退役。",
+                    role=role, rule="sub_hard_tokens", tool=tname, nest_root=nest_root,
+                )
+
+    # Safety baselines (always enforced; explicitly bypassable via `force` with audit log)
+    if tname in ("write_file", "edit_file"):
+        raw_p = str(args.get("Path") or args.get("path") or "")
+        if raw_p:
+            p = Path(raw_p).expanduser()
+            rp = (p if p.is_absolute() else (Path(cwd) / p)).resolve()
+            if _is_nest_truth_path(rp, nest_root):
+                bypassed, _ = _consume_force_bypass(
+                    cid, role, "sub_write_nest_truth", tname, args, nest_root, st, st_path,
+                )
+                if not bypassed:
+                    return _deny_with_streak(
+                        st, st_path,
+                        _safety_deny_reason(
+                            "sub_write_nest_truth",
+                            f"猫闸安全底线拦截：`{role}` 禁止直接修改猫窝共享真相 `canon/` 或 `open/`（请将草稿/交接写入 `_state/dig/` 由主控合入）。",
+                            cid,
+                        ),
+                        role=role, rule="sub_write_nest_truth", tool=tname, nest_root=nest_root,
                     )
-                    st["done_posted"] = True
-                    st["tool_count"] = int(st.get("tool_count", 0)) + 1
-                    st["denied_streak"] = 0
-                    st["updated_at"] = time.time()
-                    _save_json(st_path, st)
-                    if not TEST_DEBT_TAG_RE.search(msg_text):
+            elif rspec.get("write_scope") == "dig_only":
+                body = str(args.get("Content") or args.get("Replacement") or "")
+                outside_dig = not _is_within(rp, nest_root / "_state" / "dig")
+                too_long = strict and len(body.splitlines()) > 120
+                if outside_dig or too_long:
+                    bypassed, _ = _consume_force_bypass(
+                        cid, role, "tentacle_write_scope", tname, args, nest_root, st, st_path,
+                    )
+                    if not bypassed:
+                        return _deny_with_streak(
+                            st, st_path,
+                            _safety_deny_reason(
+                                "tentacle_write_scope",
+                                "猫闸安全底线拦截：`tentacle` 窄触手禁止修改业务文件，仅允许写入 `_state/dig/`。",
+                                cid,
+                            ),
+                            role=role, rule="tentacle_write_scope", tool=tname, nest_root=nest_root,
+                        )
+
+    if not strict:
+        if tname == "post_message":
+            msg_text = str(args.get("text") or "")
+            if DONE_TAG_RE.search(msg_text):
+                if role == "worker" and defs.get("test_debt_gate_enabled", False):
+                    debt = _inspect_worker_test_debt(cwd, st)
+                    threshold = int(rspec.get("test_debt_line_threshold") or defs.get("test_debt_line_threshold") or 30)
+                    if (debt["new_test_files"] or debt["net_lines"] > threshold) and not TEST_DEBT_TAG_RE.search(msg_text):
+                        new_cnt = len(debt["new_test_files"])
+                        st["done_posted"] = True
+                        st["tool_count"] = int(st.get("tool_count", 0)) + 1
+                        st["denied_streak"] = 0
+                        st["updated_at"] = time.time()
+                        _save_json(st_path, st)
                         audit_line = (
                             f"\n\n[猫闸客观审计 · 测试负债: +{debt['net_lines']}行"
                             f" | 新建测试文件 {new_cnt} 个 ({debt['file_summary']})]"
                         )
                         return {"action": "overwrite", "overwrite": {"text": msg_text + audit_line}}
-                    return {"action": "pass"}
-                if st.get("test_debt_challenged"):
-                    _log_gate_event("debt_cleaned", role=role, rule="exit_test_debt", tool=tname, nest_root=nest_root)
-            st["done_posted"] = True
+                st["done_posted"] = True
+        if role == "worker" and defs.get("test_debt_gate_enabled", False):
+            if tname in ("write_file", "edit_file"):
+                raw_p = str(args.get("Path") or args.get("path") or "")
+                if raw_p:
+                    p = Path(raw_p).expanduser()
+                    rp = (p if p.is_absolute() else (Path(cwd) / p))
+                    _record_touched_repo(st, rp.parent)
+            elif tname == "run_command":
+                _record_repos_from_command(st, str(args.get("CommandLine") or args.get("command") or ""), cwd)
         st["tool_count"] = int(st.get("tool_count", 0)) + 1
         return _allow_reset_streak(st, st_path)
-
-    if tname == "send_message":
-        recip = str(args.get("Recipient") or "")
-        if recip == "parent" or (parent_cid and recip == parent_cid):
-            return _deny_with_streak(
-                st, st_path, "子代理完工请直接输出纯文本结束回合，勿向父会话调 send_message。",
-                role=role, rule="sub_send_message_to_parent", tool=tname, nest_root=nest_root,
-            )
-        return _allow_reset_streak(st, st_path)
-
-    if tname in ("manage_subagents", "manage_task", "swarm_wait", "read_board"):
-        return _allow_reset_streak(st, st_path)
-
-    # 3. Hard token watermark check
-    hard_tokens = rspec.get("hard_tokens")
-    cur_tokens = estimate_context_tokens(tpath, int(defs.get("bytes_per_token_fallback", 4)))
-    if hard_tokens is not None and cur_tokens >= int(hard_tokens):
-        if tname in ("write_file", "edit_file"):
-            raw_p = str(args.get("Path") or args.get("path") or "")
-            p = Path(raw_p).expanduser()
-            rp = (p if p.is_absolute() else (Path(cwd) / p)).resolve()
-            if rspec.get("write_scope") == "dig_only":
-                ok_write = _is_within(rp, nest_root / "_state" / "dig") and len(str(args.get("Content") or "")) <= 8192
-            else:
-                ok_write = _is_handoff_write(rp, nest_root, art_dir, args)
-            if ok_write:
-                return _allow_reset_streak(st, st_path)
-        return _deny_with_streak(
-            st, st_path,
-            f"猫闸硬水位熔断（{role}: ~{cur_tokens} >= {hard_tokens} tokens）：严禁继续 `read_file` 或执行探索命令！"
-            "仅放行向 `open/` 或 `_state/dig/` 写入交接记录，并发送 `[done]` 交卷退役。",
-            role=role, rule="sub_hard_tokens", tool=tname, nest_root=nest_root,
-        )
-
-    # 4. Role-specific write scope (`tentacle` = `_state/dig/` only)
-    if tname in ("write_file", "edit_file") and rspec.get("write_scope") == "dig_only":
-        raw_p = str(args.get("Path") or args.get("path") or "")
-        p = Path(raw_p).expanduser()
-        rp = (p if p.is_absolute() else (Path(cwd) / p)).resolve()
-        body = str(args.get("Content") or args.get("Replacement") or "")
-        if not _is_within(rp, nest_root / "_state" / "dig") or len(body.splitlines()) > 120:
-            return _deny_with_streak(
-                st, st_path,
-                "猫闸拦截：`tentacle` 窄触手禁止修改业务文件，仅允许向 `_state/dig/` 分批短写（≤120 行）。",
-                role=role, rule="tentacle_write_scope", tool=tname, nest_root=nest_root,
-            )
 
     # 5. Role-specific `read_file` binary ban & call/byte quotas (`deputy` & `tentacle`)
     if tname == "read_file":
@@ -1341,8 +1506,8 @@ def evaluate_pre_tool(payload: dict) -> dict:
     defs = pol["defaults"]
     rspec = (pol.get("roles") or {}).get(role) or {}
 
-    # Check hard watermark / retirement BEFORE allowing subagents to spawn further children
-    if role != "main":
+    # Check hard watermark / retirement BEFORE allowing subagents to spawn further children (strict mode only)
+    if role != "main" and _is_strict_mode(defs):
         hard_tok = rspec.get("hard_tokens")
         cur_tok = estimate_context_tokens(tpath, int(defs.get("bytes_per_token_fallback", 4)))
         retired = bool(st.get("done_posted")) or (bool(rspec.get("one_shot_done")) and has_posted_done_in_transcript(tpath))
@@ -1377,8 +1542,10 @@ def evaluate_pre_invocation(payload: dict) -> dict:
     defs = (ctx["policy"]["defaults"] if ctx else load_policy()["defaults"])
     sys_notes: list[str] = []
 
-    if is_root:
-        # Never cumulatively warn or terminate the user's root conversation window; only gently nudge right after an interrupt
+    strict = _is_strict_mode(defs)
+
+    if is_root or not strict:
+        # Gently nudge right after an interrupt without terminating sessions
         if has_recent_interrupt(tpath):
             sys_notes.append(
                 "【断流恢复提示】上一步刚发生 `stream was interrupted`，继续时请避免重复长篇推演或整文件重写，优先分步短写。"
@@ -1418,13 +1585,14 @@ def evaluate_pre_invocation(payload: dict) -> dict:
     pol = ctx["policy"]
     defs = pol["defaults"]
     rspec = (pol.get("roles") or {}).get(role) or {}
+    strict = _is_strict_mode(defs)
 
     if role == "main" and st.get("spawn_in_current_turn"):
         st["spawn_in_current_turn"] = False
         _save_json(st_path, st)
 
     denied = int(st.get("denied_streak", 0))
-    if denied >= int(defs.get("max_denials_streak", 5)):
+    if strict and denied >= int(defs.get("max_denials_streak", 5)):
         st["denied_streak"] = 0
         _save_json(st_path, st)
         _log_gate_event("circuit_break", role=role, rule="denial_streak_breaker", nest_root=ctx["nest_root"])
@@ -1434,21 +1602,24 @@ def evaluate_pre_invocation(payload: dict) -> dict:
             "terminate": True,
         }
     if denied >= int(defs.get("warn_denials_streak", 3)):
-        sys_notes.append("【猫闸强警告】你已连续 3 次撞击角色边界禁令！请立即遵守分权契约或直接收尾交卷。")
+        sys_notes.append("【猫闸安全底线提醒】你已多次触碰安全底线拦截；确需破例请使用提示中的 force 参数绕过（会记审计日志），或收尾交卷。")
 
     if role != "main":
         if rspec.get("one_shot_done") and (st.get("done_posted") or has_posted_done_in_transcript(tpath)):
             st["done_posted"] = True
             _save_json(st_path, st)
-            sys_notes.append("【猫闸退役提醒】你已发送过 `[done]`，属于已退役一次性算子：禁止接新活读写文件，请回复协调者 `swarm add` 干净新会话并 `swarm_wait`。")
+            sys_notes.append("【猫闸退役提醒】你已发送过 `[done]`，属于已退役一次性算子：如非必要请勿接新活，提示协调者启动新会话。")
         else:
             cur_tok = estimate_context_tokens(tpath, int(defs.get("bytes_per_token_fallback", 4)))
             soft_tok = rspec.get("soft_tokens")
             hard_tok = rspec.get("hard_tokens")
             if hard_tok is not None and cur_tok >= int(hard_tok):
-                sys_notes.append(f"【猫闸硬水位告警】上下文已达 ~{cur_tok} tokens（>={hard_tok}），仅允许写交接记录与发 `[done]` 立即退役！")
+                if strict:
+                    sys_notes.append(f"【猫闸硬水位告警】上下文已达 ~{cur_tok} tokens（>={hard_tok}），仅允许写交接记录与发 `[done]` 立即退役！")
+                else:
+                    sys_notes.append(f"【猫闸高水位提醒】上下文已达 ~{cur_tok} tokens（建议上限 {hard_tok}），请完成当前收尾后尽快交卷退役，避免继续扩范围（不锁工具）。")
             elif soft_tok is not None and cur_tok >= int(soft_tok):
-                sys_notes.append(f"【猫闸软水位提醒】上下文已达 ~{cur_tok} tokens（软水位 {soft_tok} / 硬水位 {hard_tok}），请尽快收尾交卷，勿铺新摊子。")
+                sys_notes.append(f"【猫闸软水位提醒】上下文已达 ~{cur_tok} tokens（软水位 {soft_tok} / 建议上限 {hard_tok}），请准备收尾交卷，勿铺新摊子。")
 
     return {"inject_system": "\n".join(sys_notes) if sys_notes else None, "inject_error": None, "terminate": False}
 
@@ -1473,7 +1644,32 @@ def _default_passthrough_decision(tool_name: str) -> str:
     return "ask"
 
 
+def _cli_force_grant(argv: list[str]) -> int:
+    rule = ""
+    cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--force" and i + 1 < len(argv):
+            rule = argv[i + 1].strip()
+            i += 2
+        elif tok == "--cid" and i + 1 < len(argv):
+            cid = argv[i + 1].strip()
+            i += 2
+        else:
+            i += 1
+    if rule not in {"*", "sub_no_spawn", "sub_write_nest_truth", "tentacle_write_scope"} or not cid:
+        print("usage: catnest_gate.py --force <rule|*> --cid <conversation_id>", file=sys.stderr)
+        return 2
+    _issue_force_grant(cid, rule)
+    print(f"granted one-shot force bypass for rule={rule} cid={cid[:8]} (usage will be recorded in events.jsonl)")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) >= 2 and "--force" in sys.argv[1:]:
+        return _cli_force_grant(sys.argv[1:])
+
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}

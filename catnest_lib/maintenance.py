@@ -147,7 +147,7 @@ def gate_event_stats(root: Path) -> dict:
             events[ev] += 1
             if ev == "deny":
                 deny_rules[rule] += 1
-            elif ev in ("retry_bypass", "anchor_pass", "debt_cleaned"):
+            elif ev in ("retry_bypass", "anchor_pass", "debt_cleaned", "force_bypass"):
                 bypass_rules[f"{rule}:{ev}"] += 1
             elif ev == "circuit_break":
                 break_rules[rule] += 1
@@ -290,7 +290,7 @@ def cmd_settle(root: Path, args: argparse.Namespace) -> int:
     print(
         f"\n## 3. 猫闸客观分母（scope={gs['scope']} | 受管调用 {gs['calls']} 次："
         f"放行 {ev['pass']} / 注卡 {ev['spawn_stamp']} / 拦截 {ev['deny']} [{deny_rate}] / "
-        f"软拦后续(绕行={ev['retry_bypass']}, 带锚={ev['anchor_pass']}, 删测={ev['debt_cleaned']}) / "
+        f"软拦/强绕(绕行={ev['retry_bypass']}, 强绕={ev['force_bypass']}, 带锚={ev['anchor_pass']}, 删测={ev['debt_cleaned']}) / "
         f"熔断 {ev['circuit_break']} / 解闸 {ev['escape_phrase']}）"
     )
     for rname, cnt in gs["deny_rules"].most_common(8):
