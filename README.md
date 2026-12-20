@@ -1,5 +1,7 @@
 # catnest（猫窝）· 自维护人机研发工作流
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 面向**想法与约束持续涌入、无预设评判标准、跨多会话/多仓库长程演化**项目的可执行研发手册。纯本地 Markdown + Git + Python 3 标准库（零数据库、零向量库、零常驻服务、模型与 IDE 无关），仓库自身即用自己维护自己的 **Project #0**。
 
 > 跨工具判断心法归属 `rising-sea`；本手册只管可执行机制、目录契约、CLI、角色派单与探针。
@@ -108,4 +110,4 @@ python3 ./catnest.py --root /path/to/my-nest check --install-hook /path/to/code-
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE）
