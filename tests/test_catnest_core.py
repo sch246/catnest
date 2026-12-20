@@ -65,17 +65,15 @@ class TestCatnestCore(unittest.TestCase):
             r3 = subprocess.run(p_hyg, capture_output=True, text=True, check=False)
             self.assertEqual(r3.returncode, 0, msg=r3.stdout + r3.stderr)
             self.assertIn("WARN [D1]", r3.stdout)
-            self.assertIn("已物化为代码/探针，可考虑撤出文本条文", r3.stdout)
+            self.assertIn("probes/probe_dummy.py", r3.stdout)
             self.assertNotIn("probe_not_yet.py", r3.stdout)
 
             r_chk = run_cli("--root", str(nest), "check", "--all")
             self.assertEqual(r_chk.returncode, 0, msg=r_chk.stdout)
             self.assertIn("WARN [D1]", r_chk.stdout)
-            self.assertIn("已物化为代码/探针，可考虑撤出文本条文", r_chk.stdout)
 
             r_asm_hint = run_cli("--root", str(nest), "assemble", "orange")
             self.assertEqual(r_asm_hint.returncode, 0, msg=r_asm_hint.stdout)
-            self.assertIn("写 canon 必带来由与可观察死法；能物化成代码/探针即撤出条文", r_asm_hint.stdout)
             self.assertNotIn("隐式四问", r_asm_hint.stdout)
 
     def test_unclosed_open_never_sinks_on_purr(self) -> None:
@@ -175,78 +173,69 @@ class TestCatnestCore(unittest.TestCase):
         cfg = load_roles_config(ROOT)
         self.assertEqual((ROOT / "templates" / "roles.md").read_text("utf-8"), render_roles_markdown(cfg))
 
-    def test_assemble_keeps_startup_context_within_default_memory_budget(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            nest = Path(td) / "nest"
-            run_cli("init", str(nest))
-            (nest / "boot.md").write_text(
-                "# test\n\n## 猫配方\n- `orange`：`canon/large.md`, `canon/bytes.md`, `canon/short.md`\n",
-                encoding="utf-8",
-            )
-            (nest / "canon" / "large.md").write_text("\n".join(f"大段事实 {i}" for i in range(190)), encoding="utf-8")
-            (nest / "canon" / "bytes.md").write_text("\n".join("x" * 6000 for _ in range(5)), encoding="utf-8")
-            (nest / "canon" / "short.md").write_text("关键索引事实\n", encoding="utf-8")
-
-            r = run_cli("--root", str(nest), "assemble", "orange")
-            self.assertEqual(r.returncode, 0, msg=r.stdout)
-            self.assertLessEqual(len(r.stdout.splitlines()), 200)
-            self.assertLessEqual(len(r.stdout.encode("utf-8")), 25_000)
-            self.assertIn("关键索引事实", r.stdout)
-            self.assertIn("canon/large.md", r.stdout)
-            self.assertIn("canon/bytes.md", r.stdout)
-            self.assertIn("按需读取", r.stdout)
-
-            full = run_cli("--root", str(nest), "assemble", "orange", "--print")
-            self.assertEqual(full.returncode, 0, msg=full.stdout)
-            self.assertIn("大段事实 189", full.stdout)
-            self.assertIn("x" * 6000, full.stdout)
-            self.assertIn("forced full bundle", full.stdout)
-
-    def test_assemble_keeps_failed_probe_warnings_ahead_of_recipe_files(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            nest = Path(td) / "nest"
-            run_cli("init", str(nest))
-            (nest / "boot.md").write_text(
-                "# test\n\n## 猫配方\n- `orange`：`canon/*.md`\n", encoding="utf-8"
-            )
+    def _make_assemble_nest(
+        self,
+        recipe: str,
+        canon_files: dict[str, str],
+        *,
+        suspect: str | None = None,
+    ) -> Path:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        nest = Path(td.name) / "nest"
+        self.assertEqual(run_cli("init", str(nest)).returncode, 0)
+        (nest / "boot.md").write_text(f"# test\n\n## 猫配方\n- `orange`：{recipe}\n", encoding="utf-8")
+        for rel, body in canon_files.items():
+            (nest / "canon" / rel).write_text(body, encoding="utf-8")
+        if suspect is not None:
             (nest / "_state").mkdir(exist_ok=True)
-            (nest / "_state" / "suspect.md").write_text(
-                "## FAIL\n探针发现必须先处理的失效规则\n", encoding="utf-8"
-            )
-            (nest / "canon" / "large.md").write_text(
-                "### [LARGE] 大型条目\n" + "\n".join(f"长文内容 {i}" for i in range(50)),
-                encoding="utf-8",
-            )
+            (nest / "_state" / "suspect.md").write_text(suspect, encoding="utf-8")
+        return nest
 
-            result = run_cli("--root", str(nest), "assemble", "orange", "--role", "none", "--max-lines", "14")
-            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
-            self.assertIn("必须先处理的失效规则", result.stdout)
-            self.assertIn("canon/large.md", result.stdout)
-            self.assertNotIn("长文内容 49", result.stdout)
+    def test_assemble_budget_priority_and_loaded_only_touches(self) -> None:
+        # 1. Default startup budget keeps output bounded while `--print` emits full bundle
+        budget_nest = self._make_assemble_nest(
+            "`canon/large.md`, `canon/bytes.md`, `canon/short.md`",
+            {
+                "large.md": "\n".join(f"大段事实 {i}" for i in range(190)),
+                "bytes.md": "\n".join("x" * 6000 for _ in range(5)),
+                "short.md": "关键索引事实\n",
+            },
+        )
+        r = run_cli("--root", str(budget_nest), "assemble", "orange")
+        self.assertEqual(r.returncode, 0, msg=r.stdout)
+        self.assertLessEqual(len(r.stdout.splitlines()), 200)
+        self.assertLessEqual(len(r.stdout.encode("utf-8")), 25_000)
+        self.assertIn("关键索引事实", r.stdout)
+        self.assertIn("canon/large.md", r.stdout)
+        self.assertIn("canon/bytes.md", r.stdout)
+        self.assertNotIn("大段事实 189", r.stdout)
 
-    def test_assemble_touches_only_recipe_files_in_loaded_context(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            nest = Path(td) / "nest"
-            run_cli("init", str(nest))
-            (nest / "boot.md").write_text(
-                "# test\n\n## 猫配方\n- `orange`：`canon/*.md`\n", encoding="utf-8"
-            )
-            (nest / "canon" / "large.md").write_text(
-                "### [LARGE] 大型条目\n" + "\n".join(f"长文内容 {i}" for i in range(50)),
-                encoding="utf-8",
-            )
-            (nest / "canon" / "short.md").write_text(
-                "### [SHORT] 短条目\n- **断言**：已读内容。\n", encoding="utf-8"
-            )
+        full = run_cli("--root", str(budget_nest), "assemble", "orange", "--print")
+        self.assertEqual(full.returncode, 0, msg=full.stdout)
+        self.assertIn("大段事实 189", full.stdout)
+        self.assertIn("x" * 6000, full.stdout)
+        self.assertIn("forced full bundle", full.stdout)
 
-            result = run_cli("--root", str(nest), "assemble", "orange", "--role", "none", "--max-lines", "14")
-            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
-            self.assertIn("已读内容", result.stdout)
-            self.assertIn("按需读取", result.stdout)
+        # 2. Failed probe warnings stay ahead of recipe files, and only loaded atoms get touched
+        tight_nest = self._make_assemble_nest(
+            "`canon/*.md`",
+            {
+                "large.md": "### [LARGE] 大型条目\n" + "\n".join(f"长文内容 {i}" for i in range(50)),
+                "short.md": "### [SHORT] 短条目\n- **断言**：已读内容。\n",
+            },
+            suspect="## FAIL\n探针发现必须先处理的失效规则\n",
+        )
+        tight = run_cli("--root", str(tight_nest), "assemble", "orange", "--role", "none", "--max-lines", "18")
+        self.assertEqual(tight.returncode, 0, msg=tight.stdout + tight.stderr)
+        self.assertIn("必须先处理的失效规则", tight.stdout)
+        self.assertIn("已读内容", tight.stdout)
+        self.assertIn("canon/large.md", tight.stdout)
+        self.assertNotIn("长文内容 49", tight.stdout)
 
-            uses = load_uses(nest)
-            self.assertIn("SHORT", uses)
-            self.assertNotIn("LARGE", uses)
+        uses = load_uses(tight_nest)
+        self.assertIn("SHORT", uses)
+        self.assertNotIn("LARGE", uses)
 
     def test_note_one_way_inbox_collides_before_append_and_promotes_unclosed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

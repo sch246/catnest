@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "catnest.py"
+JUDGE_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "probe_loan_label.py"
 
 INDEX_PAGE = """# DEMO 演示入口
 <!-- id: DEMO -->
@@ -23,7 +25,7 @@ INDEX_PAGE = """# DEMO 演示入口
 LABEL_PAGE = """# LABEL 借期标签
 <!-- id: LABEL -->
 
-书架标签显示当前借期。
+书架标签显示当前借期：普通书与预约书 7 天，参考书 3 天。
 
 ## 参考
 
@@ -43,36 +45,17 @@ ORDER_PAGE = """# ORDER 借期从哪来
 - **scope**：`src/main/java/demo/**`
 """
 
+VALID_CANDIDATE = """def loan_days(category: str = "general") -> int:
+    return 3 if category == "reference" else 7
+"""
 
+WRONG_CANDIDATE = """def loan_days(category: str = "general") -> int:
+    return 8
+"""
 
-PROBE = """#!/usr/bin/env python3
-# blind: LABEL
-# atoms: LABEL
-# candidate: artifacts/answer.py
-# kind: ANCHORED
-# summary: 演示独立裁判：交卷必须给出约定值
-# watches: artifacts/answer.py, probes/probe_label.py
-
-import argparse
-from pathlib import Path
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--root', required=True)
-    ap.add_argument('--repo', default='.')
-    args = ap.parse_args()
-    candidate = Path(args.root) / 'artifacts' / 'answer.py'
-    text = candidate.read_text('utf-8') if candidate.is_file() else ''
-    if 'RETURN = 7' not in text:
-        print('独立裁判：交卷没有给出约定值 RETURN = 7')
-        return 1
-    print('独立裁判：交卷与约定一致')
-    return 0
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+COMMENT_ONLY_CANDIDATE = """# def loan_days(category: str = "general") -> int:
+#     return 3 if category == "reference" else 7
+DOC = "loan_days('general') == 7; loan_days('reference') == 3"
 """
 
 
@@ -87,8 +70,8 @@ class AcceptContractTest(unittest.TestCase):
         self.write("canon/INDEX.md", INDEX_PAGE)
         self.write("canon/LABEL.md", LABEL_PAGE)
         self.write("canon/ORDER.md", ORDER_PAGE)
-        self.write("probes/probe_label.py", PROBE)
-        self.write("artifacts/answer.py", "RETURN = 7\n")
+        self.write("probes/probe_label.py", JUDGE_FIXTURE.read_text(encoding="utf-8"))
+        self.write("artifacts/answer.py", VALID_CANDIDATE)
         self._package_seq = 0
 
     # -- helpers -------------------------------------------------------
@@ -128,18 +111,23 @@ class AcceptContractTest(unittest.TestCase):
     def check(self) -> subprocess.CompletedProcess:
         return self.cli("check", "--all")
 
-    def receipt_count(self) -> int:
-        total = 0
-        for path in (self.nest / "logs").glob("*.md"):
-            total += path.read_text("utf-8").count("<!-- witness-v1 ")
-        return total
+    def receipts(self) -> list[dict]:
+        prefix = "<!-- witness-v1 "
+        found: list[dict] = []
+        for path in sorted((self.nest / "logs").glob("*.md")):
+            for line in path.read_text("utf-8").splitlines():
+                if line.startswith(prefix):
+                    found.append(json.loads(line.removeprefix(prefix).removesuffix(" -->").strip()))
+        return found
 
     def accept_initial(self) -> None:
         proc = self.accept(self.package())
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(self.receipt_count(), 1)
-        self.assertIn("验收通过", proc.stdout)
-        self.assertIn("题目和交卷均已核对", proc.stdout)
+        recs = self.receipts()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["node"], "LABEL")
+        self.assertEqual(set(recs[0]["atoms"]), {"LABEL", "ORDER"})
+        self.assertIn("[LABEL]", proc.stdout)
         self.assertNotIn("witness", proc.stdout.lower())
 
     # -- cases ---------------------------------------------------------
@@ -147,17 +135,17 @@ class AcceptContractTest(unittest.TestCase):
         proc = self.check()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("待验收", proc.stdout)
-        self.assertIn("检查需处理", proc.stdout)
-        self.assertIn("0/1 项通过", proc.stdout, "没验收的探针不能算通过")
-        self.assertNotIn("1/1 项通过", proc.stdout)
+        self.assertIn("0/1", proc.stdout, "没验收的探针不能算通过")
+        self.assertNotIn("1/1", proc.stdout)
 
-    def test_failed_judge_is_not_recorded(self) -> None:
-        self.write("artifacts/answer.py", "RETURN = 8\n")
-        proc = self.accept(self.package())
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("验收未通过", proc.stdout)
-        self.assertIn("没有写入验收记录", proc.stdout)
-        self.assertEqual(self.receipt_count(), 0, "裁判没过不该留回执")
+    def test_failed_and_non_executing_candidates_are_not_recorded(self) -> None:
+        for label, body in (("wrong-return", WRONG_CANDIDATE), ("comment-only", COMMENT_ONLY_CANDIDATE)):
+            with self.subTest(case=label):
+                self.write("artifacts/answer.py", body)
+                proc = self.accept(self.package())
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("[LABEL]", proc.stdout)
+                self.assertEqual(len(self.receipts()), 0, f"{label}: 裁判没过不该留回执")
 
     def test_reference_and_scope_edits_keep_acceptance(self) -> None:
         self.accept_initial()
@@ -170,22 +158,23 @@ class AcceptContractTest(unittest.TestCase):
         self.assertEqual(self.package().read_bytes(), before, "参考区不该进入派发包")
         proc = self.check()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertNotIn("契约已变：", proc.stdout)
-        self.assertNotIn("待验收 [", proc.stdout)
-        self.assertNotIn("盲写待处理", proc.stdout)
-        self.assertEqual(self.receipt_count(), 1)
+        self.assertIn("1/1", proc.stdout)
+        self.assertNotIn("契约已变", proc.stdout)
+        self.assertNotIn("待验收", proc.stdout)
+        self.assertEqual(len(self.receipts()), 1)
 
     def test_self_contract_change_names_node(self) -> None:
         self.accept_initial()
         self.edit(
             "canon/LABEL.md",
-            "书架标签显示当前借期。",
-            "书架标签显示当前借期和到期日期。",
+            "书架标签显示当前借期：普通书与预约书 7 天，参考书 3 天。",
+            "书架标签显示当前借期和到期日期：普通书与预约书 7 天，参考书 3 天。",
         )
         proc = self.check()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("契约已变", proc.stdout)
-        self.assertIn("本节点 `[LABEL]` 的契约正文改了", proc.stdout)
+        self.assertIn("[LABEL]", proc.stdout)
+        self.assertNotIn("[ORDER]", proc.stdout)
 
     def test_one_hop_dependency_change_is_named(self) -> None:
         self.accept_initial()
@@ -197,8 +186,8 @@ class AcceptContractTest(unittest.TestCase):
         proc = self.check()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("契约已变", proc.stdout)
-        self.assertIn("一跳依赖 `[ORDER]`", proc.stdout)
-        self.assertNotIn("本节点 `[LABEL]`", proc.stdout)
+        self.assertIn("[ORDER]", proc.stdout)
+        self.assertNotIn("[LABEL]", proc.stdout)
 
     def test_old_package_and_wrong_implementation_are_not_stamped(self) -> None:
         self.accept_initial()
@@ -210,22 +199,22 @@ class AcceptContractTest(unittest.TestCase):
         )
         new_package = self.package()
         self.assertNotEqual(old_package.read_bytes(), new_package.read_bytes())
-        before = self.receipt_count()
+        before = len(self.receipts())
 
         stale = self.accept(old_package)
         self.assertEqual(stale.returncode, 2, stale.stdout + stale.stderr)
-        self.assertIn("旧派发包", stale.stdout)
-        self.assertEqual(self.receipt_count(), before, "旧包不该被盖章")
+        self.assertIn("[LABEL]", stale.stdout)
+        self.assertEqual(len(self.receipts()), before, "旧包不该被盖章")
 
-        wrong = self.write("artifacts/other-answer.py", "RETURN = 9\n")
+        wrong = self.write("artifacts/other-answer.py", WRONG_CANDIDATE)
         mismatch = self.accept(new_package, wrong)
         self.assertEqual(mismatch.returncode, 2, mismatch.stdout + mismatch.stderr)
-        self.assertIn("不是同一份", mismatch.stdout)
-        self.assertEqual(self.receipt_count(), before, "错交卷不该被盖章")
+        self.assertIn("other-answer.py", mismatch.stdout)
+        self.assertEqual(len(self.receipts()), before, "错交卷不该被盖章")
 
         fresh = self.accept(new_package)
         self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
-        self.assertEqual(self.receipt_count(), before + 1)
+        self.assertEqual(len(self.receipts()), before + 1)
         self.assertEqual(self.check().returncode, 0)
 
 

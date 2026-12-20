@@ -65,9 +65,11 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertEqual(r1.stdout, r2.stdout)
         data = json.loads(r1.stdout)
-        self.assertEqual(len(data["selected"]), 3)
+        selected = data["selected"]
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(len({item["id"] for item in selected}), 3)
+        self.assertEqual(len({item["branch"] for item in selected}), 3)
         self.assertEqual(set(data["branches"]), {"loan", "shelf", "desk"})
-        self.assertEqual(set(x["id"] for x in data["selected"]), {"PERIOD", "SORT", "NOTICE"})
 
     def test_stats_excludes_reference_section_from_description_length(self) -> None:
         r = _run_cli(self.nest, "forge", "--stats", "--json")

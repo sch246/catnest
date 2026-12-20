@@ -130,6 +130,29 @@ PAGE_FIXTURE = {
 }
 
 
+def _tree_entries(out: str) -> list[tuple[int, str]]:
+    entries: list[tuple[int, str]] = []
+    for line in out.splitlines():
+        m = re.match(r"^( *)- \[([A-Z0-9_]+)\]", line)
+        if m:
+            entries.append((len(m.group(1)), m.group(2)))
+    return entries
+
+
+def _impact_sections(out: str) -> dict[str, tuple[int, set[str]]]:
+    sections: dict[str, tuple[int, set[str]]] = {}
+    current: str | None = None
+    for line in out.splitlines():
+        hdr = re.match(r"^([^（(：:]+)[（(](\d+)[）)]", line.strip())
+        if hdr:
+            current = hdr.group(1).strip()
+            sections[current] = (int(hdr.group(2)), set())
+            continue
+        if current is not None and line.lstrip().startswith("- "):
+            sections[current][1].update(re.findall(r"\[([A-Z0-9_]+)\]", line))
+    return sections
+
+
 class TestIntentGraph(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -140,7 +163,6 @@ class TestIntentGraph(unittest.TestCase):
         (self.nest / "canon" / "01.md").write_text(ATOMS, encoding="utf-8")
         (self.nest / "open" / "01.md").write_text("# open\n", encoding="utf-8")
         self.repo = self.base / "repo"
-        self._make_repo()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -185,48 +207,44 @@ class TestIntentGraph(unittest.TestCase):
     def test_legacy_tree_impact_and_bundle(self) -> None:
         rc, out = self._run(ig.cmd_tree, argparse.Namespace(node=None))
         self.assertEqual(rc, 0)
-        self.assertIn("- [A] 根意图", out)
-        self.assertIn("  - [B] 子意图", out)
-        self.assertIn("    - [C] 下游", out)
-        self.assertIn("- [D] 另一根", out)
+        self.assertEqual(_tree_entries(out), [(0, "A"), (2, "B"), (4, "C"), (0, "D")])
 
         rc, out = self._run(ig.cmd_tree, argparse.Namespace(node="C"))
         self.assertEqual(rc, 0)
-        self.assertIn("节点 [C]", out)
-        self.assertIn("- [C] 下游", out)
+        self.assertEqual(_tree_entries(out), [(0, "C")])
 
         rc, out = self._run(ig.cmd_impact, argparse.Namespace(target="B"))
         self.assertEqual(rc, 0)
-        self.assertIn("直接依赖者（1）：", out)
-        self.assertIn("[C] 下游", out)
-        self.assertNotIn("[A] 根意图", out)  # 树父不是依赖
-        self.assertIn("传递依赖者（0）：无", out)
+        sec_b = _impact_sections(out)
+        self.assertEqual(sec_b["直接依赖者"], (1, {"C"}))
+        self.assertEqual(sec_b["传递依赖者"], (0, set()))
+        self.assertNotIn("A", sec_b["直接依赖者"][1])  # 树父不是依赖
 
         rc, out = self._run(ig.cmd_impact, argparse.Namespace(target="A"))
         self.assertEqual(rc, 0)
-        self.assertIn("直接依赖者（2）：", out)
-        self.assertIn("[B] 子意图", out)
-        self.assertIn("[D] 另一根", out)
-        self.assertIn("传递依赖者（1）：", out)
-        self.assertIn("[C] 下游", out)
+        sec_a = _impact_sections(out)
+        self.assertEqual(sec_a["直接依赖者"], (2, {"B", "D"}))
+        self.assertEqual(sec_a["传递依赖者"], (1, {"C"}))
 
         rc, out = self._run(
             ig.cmd_impact,
             argparse.Namespace(target="module/src/main/java/x/A.java#L1-L5"),
         )
         self.assertEqual(rc, 0)
-        self.assertIn("状态：已映射（2 个节点）", out)
-        self.assertIn("映射节点（2）：", out)
-        self.assertIn("直接消费者（2）：", out)
-        self.assertIn("传递消费者（1）：", out)
-        self.assertIn("[C] 下游", out)
+        sec_file = _impact_sections(out)
+        self.assertIn("已映射", out)
+        self.assertEqual(sec_file["映射节点"], (2, {"A", "D"}))
+        self.assertEqual(sec_file["直接消费者"], (2, {"B", "D"}))
+        self.assertEqual(sec_file["传递消费者"], (1, {"C"}))
 
         rc, out = self._run(
             ig.cmd_impact,
             argparse.Namespace(target="module/src/main/java/x/B.java"),
         )
         self.assertEqual(rc, 0)
-        self.assertIn("状态：未映射（在声明 scope 内）", out)
+        self.assertIn("未映射", out)
+        self.assertIn("scope", out)
+        self.assertNotIn("不在", out)
 
         text, locks = ig.bundle(self.nest, "C")
         self.assertIn("### [C]\n\n断言：C 依赖 B。", text)
@@ -262,6 +280,7 @@ class TestIntentGraph(unittest.TestCase):
             ig.bundle(self.nest, "B")
 
     def test_coverage_counts_detail_and_commit_denominator(self) -> None:
+        self._make_repo()
         rc, out = self._run(
             ig.cmd_coverage,
             argparse.Namespace(repo=str(self.repo), ref="HEAD"),
@@ -404,11 +423,13 @@ class TestIntentGraph(unittest.TestCase):
 
         rc, out = self._run(ig.cmd_tree, argparse.Namespace(node=None))
         self.assertEqual(rc, 0)
-        self.assertIn("- [ROOT] 总图", out)
-        self.assertIn("  - [ORDER] 订单", out)
-        self.assertIn("    - [SHIP] 发货", out)
-        self.assertIn("  - [POLL] 投票入口", out)
-        self.assertIn("- [OLD] 老窝", out)
+        self.assertEqual(
+            _tree_entries(out),
+            [
+                (0, "A"), (2, "B"), (4, "C"), (0, "D"),
+                (0, "OLD"), (0, "ROOT"), (2, "ORDER"), (4, "SHIP"), (2, "POLL"),
+            ],
+        )
 
     def test_page_contract_ends_at_fence_aware_h2_and_hides_metadata(self) -> None:
         self._write_pages()
@@ -494,9 +515,7 @@ class TestIntentGraph(unittest.TestCase):
             argparse.Namespace(node="canon/order/INDEX.md"),
         )
         self.assertEqual(rc, 0)
-        self.assertIn("节点 [ORDER]", out)
-        self.assertIn("- [ORDER] 订单", out)
-        self.assertIn("- [SHIP] 发货", out)
+        self.assertEqual(_tree_entries(out), [(0, "ORDER"), (2, "SHIP")])
 
     def test_multiple_top_level_folders_without_root_index(self) -> None:
         multi = self.base / "multi"
